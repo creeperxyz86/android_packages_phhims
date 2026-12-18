@@ -346,7 +346,7 @@ class SipHandler(val ctxt: Context) {
         else
             SipConnectionTcp(network, pcscfAddr, localAddr)
         val plainRegReply = try {
-            plainSocket.setSoTimeout(10_000)
+            plainSocket.setSoTimeout(20_000)
             plainSocket.connect(5060)
             var bindAttempts = 0
             while (true) {
@@ -474,7 +474,7 @@ class SipHandler(val ctxt: Context) {
             serverSocket.enableIpsec(ipSecManager, serverInTransform, serverOutTransform)
             serverSocketUdp.enableIpsec(ipSecManager, serverInTransform, serverOutTransform)
         }
-        socket.setSoTimeout(15_000)
+        socket.setSoTimeout(20_000)
         socket.setKeepAlive(true)
         socket.connect(portS)
         updateCommonHeaders(socket)
@@ -507,6 +507,30 @@ class SipHandler(val ctxt: Context) {
         // - connection to server socket
         // start both in threads as we're only called here from network
         // callback from which it's better to return
+        if (socket is SipConnectionTcp) {
+            CoroutineScope(Dispatchers.IO).launch {
+                val keepAliveBytes = "\r\n\r\n".toByteArray()
+                while (myGen == connectionGeneration.get() && !networkLost) {
+                    try {
+                        Thread.sleep(60_000L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    if (myGen != connectionGeneration.get() || networkLost) break
+                    try {
+                        val writer = socket.gWriter()
+                        synchronized(writer) {
+                            writer.write(keepAliveBytes)
+                            writer.flush()
+                        }
+                    } catch (t: Throwable) {
+                        Rlog.d(TAG, "TCP keepalive write failed, closing socket", t)
+                        try { socket.close() } catch (_: Throwable) {}
+                        break
+                    }
+                }
+            }
+        }
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 while (parseMessage(socket.gReader(), socket.gWriter())) { }
@@ -518,8 +542,7 @@ class SipHandler(val ctxt: Context) {
                 if (!networkLost) {
                     Rlog.w(TAG, "Main SIP socket closed unexpectedly, reconnecting...")
                     imsReady = false
-                    imsFailureCallback?.invoke()
-                    Thread.sleep(2000)
+                    Thread.sleep(500)
                     connectWithRetry()
                 }
             }
@@ -593,15 +616,15 @@ class SipHandler(val ctxt: Context) {
                     cleanupSockets()
                     if (networkLost) return
                     attempt += 1
-                    if (attempt >= 8 && !notifiedFailure) {
+                    if (attempt >= 2 && !notifiedFailure) {
                         notifiedFailure = true
                         imsReady = false
                         imsFailureCallback?.invoke()
                     }
                     val delayMs = if (attempt < 8) {
-                        minOf(attempt * 2000L, 10_000L)
+                        minOf(attempt * 1500L, 10_000L)
                     } else {
-                        30_000L
+                        15_000L
                     }
                     try {
                         Thread.sleep(delayMs)
@@ -630,6 +653,27 @@ class SipHandler(val ctxt: Context) {
             imsFailureCallback?.invoke()
             cleanupSockets()
             thread { connectWithRetry() }
+        }
+    }
+
+    fun sendKeepAliveOrReconnect() {
+        if (networkLost || !this::network.isInitialized) return
+        if (!imsReady || !this::socket.isInitialized) {
+            thread { connectWithRetry() }
+            return
+        }
+        if (socket is SipConnectionTcp) {
+            try {
+                val writer = socket.gWriter()
+                synchronized(writer) {
+                    writer.write("\r\n\r\n".toByteArray())
+                    writer.flush()
+                }
+            } catch (t: Throwable) {
+                Rlog.w(TAG, "Alarm keepalive failed, triggering reconnect", t)
+                cleanupSockets()
+                thread { connectWithRetry() }
+            }
         }
     }
 
@@ -1717,6 +1761,11 @@ a=sendrecv
         if (contentType != "application/sdp") return 404
 
         val callId = request.headers["call-id"]!![0]
+        val existing = activeCalls[callId]
+        if (existing != null && !existing.stopped.get()) {
+            Rlog.d(TAG, "Ignoring duplicate INVITE for active call $callId")
+            return if (existing.started.get()) 0 else 100
+        }
         val f = request.headers["from"]
         val r = Regex(".*(sip|tel):([^@]*).*")
         val m = r.find(f!![0]!!)!!.groups[2]!!.value

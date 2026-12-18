@@ -46,5 +46,6 @@
       <!--android:enabled="true"-->
     </application>
     <protected-broadcast android:name="me.phh.ims.ALARM_PERIODIC_REGISTER" />
+    <protected-broadcast android:name="me.phh.ims.ALARM_KEEPALIVE" />
 
 </manifest>

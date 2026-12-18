@@ -15,17 +15,30 @@ class PhhImsBroadcastReceiver : BroadcastReceiver() {
     }
 
     val ALARM_PERIODIC_REGISTER = "me.phh.ims.ALARM_PERIODIC_REGISTER"
+    val ALARM_KEEPALIVE = "me.phh.ims.ALARM_KEEPALIVE"
 
     override fun onReceive(ctxt: Context, intent: Intent) {
         Rlog.d(TAG, "Alarm fired with ${intent.action}")
+        val imsService = PhhImsService.Companion.instance ?: return
         if (intent.action == ALARM_PERIODIC_REGISTER) {
-            val imsService = PhhImsService.Companion.instance ?: return
             // rearm alarm
             imsService.armPeriodicRegisterAlarm()
             val pendingResult = goAsync()
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     imsService.mmTelFeature?.sipHandler?.reRegisterOrReconnect()
+                } finally {
+                    pendingResult.finish()
+                }
+            }
+            return
+        }
+        if (intent.action == ALARM_KEEPALIVE) {
+            imsService.armKeepAliveAlarm()
+            val pendingResult = goAsync()
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    imsService.mmTelFeature?.sipHandler?.sendKeepAliveOrReconnect()
                 } finally {
                     pendingResult.finish()
                 }
