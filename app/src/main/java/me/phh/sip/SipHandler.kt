@@ -150,6 +150,8 @@ class SipHandler(val ctxt: Context) {
     private val activeCalls = ConcurrentHashMap<String, Call>()
     private val mediaThreads = ConcurrentHashMap<Thread, String>()
     private val connectLock = Object()
+    private val isConnecting = AtomicBoolean(false)
+    private val connectionGeneration = AtomicInteger(0)
     @Volatile private var networkLost = false
 
     private val amrSpeechBits = intArrayOf(
@@ -287,15 +289,35 @@ class SipHandler(val ctxt: Context) {
         return true
     }
 
+    private fun resetSessionState() {
+        imsReady = false
+        mySip = ""
+        myTel = ""
+        contact = ""
+        registerCounter = 1
+        akaDigest =
+            """Digest username="$user",realm="$realm",nonce="",uri="sip:$realm",response="",algorithm=AKAv1-MD5"""
+        registerHeaders =
+            """
+            From: <sip:$user>
+            To: <sip:$user>
+            """.toSipHeadersMap() + generateCallId()
+        commonHeaders = "".toSipHeadersMap()
+        cbLock.withLock { responseCallbacks = mapOf() }
+    }
+
     var abandonnedBecauseOfNoPcscf = false
-    fun connect() {
+    fun connect(pcscfIndex: Int = 0) {
+        val myGen = connectionGeneration.incrementAndGet()
+        cleanupSockets()
+        resetSessionState()
         abandonnedBecauseOfNoPcscf = false
-        Rlog.d(TAG, "Trying to connect to SIP server")
+        Rlog.d(TAG, "Trying to connect to SIP server (attempt index $pcscfIndex)")
         val lp = connectivityManager.getLinkProperties(network)
         Rlog.d(TAG, "Got link properties $lp")
         val pcscfs = (lp!!.javaClass.getMethod("getPcscfServers").invoke(lp) as List<*>).sortedBy { if(it is Inet6Address) 0 else 1 }
         val pcscf = if (pcscfs.isNotEmpty()) {
-            pcscfs[0] as InetAddress
+            pcscfs[pcscfIndex % pcscfs.size] as InetAddress
         } else {
             Rlog.w(TAG, "Had no Pcscf Sever defined, aborting")
             val t = try { InetAddress.getByName("ims.mnc${mnc}.mcc${mcc}.pub.3gppnetwork.org") } catch(t: Throwable) { null }
@@ -323,20 +345,32 @@ class SipHandler(val ctxt: Context) {
             SipConnectionUdp(network, pcscfAddr, localAddr)
         else
             SipConnectionTcp(network, pcscfAddr, localAddr)
-        plainSocket.connect(5060)
-        socket = if(plainSocket is SipConnectionTcp)
-                SipConnectionTcp(network, pcscfAddr, plainSocket.gLocalAddr())
-            else
-                SipConnectionUdp(network, pcscfAddr, plainSocket.gLocalAddr())
-        serverSocket =
-            SipConnectionTcpServer(network, pcscfAddr, plainSocket.gLocalAddr(), socket.gLocalPort() + 1)
-        serverSocketUdp =
-            SipConnectionUdpServer(network, pcscfAddr, plainSocket.gLocalAddr(), socket.gLocalPort() + 1)
+        val plainRegReply = try {
+            plainSocket.setSoTimeout(10_000)
+            plainSocket.connect(5060)
+            var bindAttempts = 0
+            while (true) {
+                socket = if (plainSocket is SipConnectionTcp)
+                    SipConnectionTcp(network, pcscfAddr, plainSocket.gLocalAddr())
+                else
+                    SipConnectionUdp(network, pcscfAddr, plainSocket.gLocalAddr())
+                try {
+                    serverSocket =
+                        SipConnectionTcpServer(network, pcscfAddr, plainSocket.gLocalAddr(), socket.gLocalPort() + 1)
+                    serverSocketUdp =
+                        SipConnectionUdpServer(network, pcscfAddr, plainSocket.gLocalAddr(), socket.gLocalPort() + 1)
+                    break
+                } catch (e: BindException) {
+                    try { socket.close() } catch (_: Throwable) {}
+                    try { if (::serverSocket.isInitialized) serverSocket.close() } catch (_: Throwable) {}
+                    bindAttempts += 1
+                    if (bindAttempts >= 5) throw e
+                }
+            }
 
-        Rlog.d(TAG, "Src port is ${socket.gLocalPort()}, TCP server port is ${serverSocket.localPort}, UDP server port is ${serverSocketUdp.localPort}")
-        updateCommonHeaders(plainSocket)
-        register(plainSocket.gWriter())
-        val plainRegReply =
+            Rlog.d(TAG, "Src port is ${socket.gLocalPort()}, TCP server port is ${serverSocket.localPort}, UDP server port is ${serverSocketUdp.localPort}")
+            updateCommonHeaders(plainSocket)
+            register(plainSocket.gWriter())
             if (plainSocket is SipConnectionTcp) {
                 plainSocket.gReader().parseMessage()
             } else {
@@ -345,14 +379,15 @@ class SipHandler(val ctxt: Context) {
                     serverSocketUdp.gReader().parseMessage()
                 else
                     plainSocket.gReader().parseMessage()
-
             }
+        } finally {
+            try { plainSocket.close() } catch (_: Throwable) {}
+        }
         Rlog.d(TAG, "Received $plainRegReply")
-        plainSocket.close()
         if (plainRegReply !is SipResponse || plainRegReply.statusCode != 401) {
             Rlog.w(TAG, "Didn't get expected response from initial register, aborting")
-            imsFailureCallback?.invoke()
-            return
+            cleanupSockets()
+            throw IllegalStateException("Unexpected initial REGISTER reply: $plainRegReply")
         }
 
         val (wwwAuthenticateType, wwwAuthenticateParams) =
@@ -439,6 +474,8 @@ class SipHandler(val ctxt: Context) {
             serverSocket.enableIpsec(ipSecManager, serverInTransform, serverOutTransform)
             serverSocketUdp.enableIpsec(ipSecManager, serverInTransform, serverOutTransform)
         }
+        socket.setSoTimeout(15_000)
+        socket.setKeepAlive(true)
         socket.connect(portS)
         updateCommonHeaders(socket)
         register()
@@ -446,14 +483,15 @@ class SipHandler(val ctxt: Context) {
             if (socket is SipConnectionTcp) socket.gReader()
             else if (socket is SipConnectionUdp) serverSocketUdp.gReader()
             else socket.gReader()
-        ).parseMessage()!!
+        ).parseMessage()
         Rlog.d(TAG, "Received $regReply")
 
         if (regReply !is SipResponse || regReply.statusCode != 200) {
             Rlog.w(TAG, "Could not connect, aborting SIP")
-            imsFailureCallback?.invoke()
-            return
+            cleanupSockets()
+            throw IllegalStateException("Unexpected auth REGISTER reply: $regReply")
         }
+        socket.setSoTimeout(0)
 
         setResponseCallback(registerHeaders["call-id"]!![0], ::registerCallback)
         setRequestCallback(SipMethod.MESSAGE, ::handleSms)
@@ -475,13 +513,15 @@ class SipHandler(val ctxt: Context) {
             } catch(t: Throwable) {
                 Rlog.d(TAG, "Got exception in main/control socket", t)
             }
-            cleanupSockets()
-            if (!networkLost) {
-                Rlog.w(TAG, "Main SIP socket closed unexpectedly, reconnecting...")
-                imsReady = false
-                imsFailureCallback?.invoke()
-                Thread.sleep(2000)
-                connectWithRetry()
+            if (myGen == connectionGeneration.get()) {
+                cleanupSockets()
+                if (!networkLost) {
+                    Rlog.w(TAG, "Main SIP socket closed unexpectedly, reconnecting...")
+                    imsReady = false
+                    imsFailureCallback?.invoke()
+                    Thread.sleep(2000)
+                    connectWithRetry()
+                }
             }
         }
         CoroutineScope(Dispatchers.IO).launch {
@@ -526,29 +566,70 @@ class SipHandler(val ctxt: Context) {
     private fun cleanupSockets() {
         try { if (::plainSocket.isInitialized) plainSocket.close() } catch (_: Throwable) {}
         try { if (::socket.isInitialized) socket.close() } catch (_: Throwable) {}
-        try { if (::serverSocket.isInitialized) serverSocket.serverSocket.close() } catch (_: Throwable) {}
-        try { if (::serverSocketUdp.isInitialized) serverSocketUdp.socket.close() } catch (_: Throwable) {}
+        try { if (::serverSocket.isInitialized) serverSocket.close() } catch (_: Throwable) {}
+        try { if (::serverSocketUdp.isInitialized) serverSocketUdp.close() } catch (_: Throwable) {}
+        if (::ipsecSettings.isInitialized) {
+            try { ipsecSettings.clientSpiC.close() } catch (_: Throwable) {}
+            try { ipsecSettings.clientSpiS.close() } catch (_: Throwable) {}
+            try { ipsecSettings.serverSpiC?.close() } catch (_: Throwable) {}
+            try { ipsecSettings.serverSpiS?.close() } catch (_: Throwable) {}
+        }
     }
 
     fun connectWithRetry() {
-        synchronized(connectLock) {
-            for (attempt in 1..8) {
-                if (networkLost) return
+        if (!isConnecting.compareAndSet(false, true)) {
+            Rlog.d(TAG, "Connect already in progress, skipping duplicate request")
+            return
+        }
+        try {
+            var attempt = 0
+            var notifiedFailure = false
+            while (!networkLost) {
                 try {
-                    connect()
+                    connect(attempt)
                     return
                 } catch (t: Throwable) {
-                    Rlog.w(TAG, "SIP connect attempt $attempt failed", t)
+                    Rlog.w(TAG, "SIP connect attempt ${attempt + 1} failed", t)
                     cleanupSockets()
                     if (networkLost) return
+                    attempt += 1
+                    if (attempt >= 8 && !notifiedFailure) {
+                        notifiedFailure = true
+                        imsReady = false
+                        imsFailureCallback?.invoke()
+                    }
+                    val delayMs = if (attempt < 8) {
+                        minOf(attempt * 2000L, 10_000L)
+                    } else {
+                        30_000L
+                    }
                     try {
-                        Thread.sleep(minOf(attempt * 2000L, 10000L))
+                        Thread.sleep(delayMs)
                     } catch (_: InterruptedException) {
                         return
                     }
                 }
             }
+        } finally {
+            isConnecting.set(false)
+        }
+    }
+
+    fun reRegisterOrReconnect() {
+        if (networkLost || !this::network.isInitialized) return
+        if (!imsReady || !this::socket.isInitialized) {
+            Rlog.w(TAG, "Periodic register: SIP not ready, triggering reconnect")
+            thread { connectWithRetry() }
+            return
+        }
+        try {
+            register()
+        } catch (t: Throwable) {
+            Rlog.w(TAG, "Periodic register failed, triggering reconnect", t)
+            imsReady = false
             imsFailureCallback?.invoke()
+            cleanupSockets()
+            thread { connectWithRetry() }
         }
     }
 
@@ -567,9 +648,13 @@ class SipHandler(val ctxt: Context) {
                     Rlog.d(TAG, "IMS network unavailable")
                 }
 
-                override fun onLost(network: Network) {
+                override fun onLost(_network: Network) {
+                    if (this@SipHandler::network.isInitialized && network != _network) return
                     Rlog.d(TAG, "IMS network lost")
                     networkLost = true
+                    imsReady = false
+                    imsFailureCallback?.invoke()
+                    cleanupSockets()
                 }
 
                 override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
@@ -592,24 +677,37 @@ class SipHandler(val ctxt: Context) {
                     linkProperties: LinkProperties
                 ) {
                     Rlog.d(TAG, "IMS network link properties changed $linkProperties")
-                    val pcscfs = linkProperties!!.javaClass.getMethod("getPcscfServers").invoke(linkProperties) as List<*>
+                    val pcscfs = linkProperties.javaClass.getMethod("getPcscfServers").invoke(linkProperties) as List<*>
                     Rlog.d(TAG, "Got pcscfs $pcscfs")
-                    if(pcscfs.isNotEmpty() && abandonnedBecauseOfNoPcscf) {
+                    val addrs = linkProperties.linkAddresses.map { it.address }
+                    val localAddrChanged = this@SipHandler::localAddr.isInitialized && !addrs.contains(localAddr)
+                    if (localAddrChanged) {
+                        Rlog.w(TAG, "IMS local address changed, reconnecting")
+                        imsReady = false
+                        cleanupSockets()
+                        thread { connectWithRetry() }
+                    } else if (pcscfs.isNotEmpty() && (abandonnedBecauseOfNoPcscf || (!imsReady && !isConnecting.get() && !networkLost && this@SipHandler::network.isInitialized))) {
                         thread { connectWithRetry() }
                     }
                 }
 
                 override fun onAvailable(_network: Network) {
                     Rlog.d(TAG, "Got IMS network.")
+                    val firstNetwork = !this@SipHandler::network.isInitialized
+                    val networkChanged = !firstNetwork && network != _network
+                    val wasLost = networkLost
                     networkLost = false
-                    if (!this@SipHandler::network.isInitialized) {
-                        network = _network
+                    network = _network
+                    if (firstNetwork || networkChanged || wasLost || (!imsReady && !isConnecting.get())) {
+                        if (networkChanged || wasLost) {
+                            cleanupSockets()
+                        }
                         thread {
-                            Thread.sleep(4000)
+                            if (firstNetwork) Thread.sleep(4000)
                             connectWithRetry()
                         }
                     } else {
-                        Rlog.d(TAG, "... don't try anything")
+                        Rlog.d(TAG, "... already connected on same network")
                     }
                 }
             }
@@ -710,8 +808,11 @@ class SipHandler(val ctxt: Context) {
 
     fun registerCallback(response: SipResponse): Boolean {
         // once we get there all register must be successful
-        // on failure just abort thread, ims will restart
-        require(response.statusCode == 200)
+        // on failure abort control socket so connectWithRetry() cleanly re-authenticates
+        if (response.statusCode != 200) {
+            Rlog.w(TAG, "REGISTER got status ${response.statusCode}, triggering reconnect")
+            throw IllegalStateException("REGISTER failed with ${response.statusCode}")
+        }
 
         val r =  Regex("lr;[^>]*")
         val route =

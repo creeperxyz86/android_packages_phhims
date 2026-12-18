@@ -27,6 +27,8 @@ import java.nio.channels.spi.SelectorProvider
 /* wrapper around sockets + establish ipsec tunnel given ipsec helpers */
 interface SipConnection {
     fun close()
+    fun setSoTimeout(timeoutMs: Int)
+    fun setKeepAlive(enabled: Boolean)
     fun enableIpsec(
         ipSecBuilder: IpSecTransform.Builder,
         ipSecManager: IpSecManager,
@@ -71,7 +73,7 @@ class SipConnectionTcp(
 
     override fun connect(_remotePort: Int) {
         remotePort = _remotePort
-        socket.connect(InetSocketAddress(remoteAddr, remotePort))
+        socket.connect(InetSocketAddress(remoteAddr, remotePort), 10_000)
         if (_localAddr == null) {
             // localAddr/Port only valid after connect if no explicit bind
             localAddr = socket.localAddress
@@ -80,6 +82,14 @@ class SipConnectionTcp(
         writer = socket.getOutputStream()
         reader = socket.getInputStream().sipReader()
         connected = true
+    }
+
+    override fun setSoTimeout(timeoutMs: Int) {
+        socket.soTimeout = timeoutMs
+    }
+
+    override fun setKeepAlive(enabled: Boolean) {
+        socket.keepAlive = enabled
     }
 
     override fun gWriter(): OutputStream {
@@ -99,7 +109,9 @@ class SipConnectionTcp(
     }
 
     override fun close() {
-        socket.close()
+        try { socket.close() } catch (_: Throwable) {}
+        try { if (::inTransform.isInitialized) inTransform.close() } catch (_: Throwable) {}
+        try { if (::outTransform.isInitialized) outTransform.close() } catch (_: Throwable) {}
     }
 
     override fun enableIpsec(
@@ -134,11 +146,18 @@ class SipConnectionTcpServer(
 
     init {
         serverSocket = ServerSocket()
+        serverSocket.reuseAddress = true
         serverSocket.bind(InetSocketAddress(localAddr, localPort))
         serverSocketFd =
             serverSocket.javaClass.getMethod("getFileDescriptor\$").invoke(serverSocket)
                 as FileDescriptor
         network.bindSocket(serverSocketFd)
+    }
+
+    fun close() {
+        try { serverSocket.close() } catch (_: Throwable) {}
+        try { if (::inTransform.isInitialized) inTransform.close() } catch (_: Throwable) {}
+        try { if (::outTransform.isInitialized) outTransform.close() } catch (_: Throwable) {}
     }
 
     fun accept(): Pair<SipReader, OutputStream> {
@@ -269,8 +288,18 @@ class SipConnectionUdp(
         return socket.channel
     }
 
+    override fun setSoTimeout(timeoutMs: Int) {
+        socket.soTimeout = timeoutMs
+    }
+
+    override fun setKeepAlive(enabled: Boolean) {
+        // Not applicable to DatagramSocket
+    }
+
     override fun close() {
-        socket.close()
+        try { socket.close() } catch (_: Throwable) {}
+        try { if (::inTransform.isInitialized) inTransform.close() } catch (_: Throwable) {}
+        try { if (::outTransform.isInitialized) outTransform.close() } catch (_: Throwable) {}
     }
 
     override fun enableIpsec(
@@ -304,12 +333,19 @@ class SipConnectionUdpServer(
     lateinit var outTransform: IpSecTransform
     init {
         val channel = DatagramChannel.open(if(remoteAddr is Inet6Address) StandardProtocolFamily.INET6 else StandardProtocolFamily.INET)
-        channel.bind(InetSocketAddress(localAddr, localPort))
         socket = channel.socket()
+        socket.reuseAddress = true
+        channel.bind(InetSocketAddress(localAddr, localPort))
         network.bindSocket(socket)
         socketFd =
             socket.javaClass.getMethod("getFileDescriptor\$").invoke(socket)
                 as FileDescriptor
+    }
+
+    fun close() {
+        try { socket.close() } catch (_: Throwable) {}
+        try { if (::inTransform.isInitialized) inTransform.close() } catch (_: Throwable) {}
+        try { if (::outTransform.isInitialized) outTransform.close() } catch (_: Throwable) {}
     }
 
     fun gReader(): SipReader {

@@ -35,13 +35,19 @@ class PhhImsService : ImsService() {
     fun armPeriodicRegisterAlarm() {
         val alarmManager = this.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val intent = Intent(receiver.ALARM_PERIODIC_REGISTER)
+        intent.setPackage(packageName)
         val pendingIntent =
-            PendingIntent.getBroadcast(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
-        // We want recurring 3000s but recurring alarms don't wake up from
-        // doze: alarm will re-arm itself.
+            PendingIntent.getBroadcast(
+                this,
+                0,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+        // We want recurring 1500s (25m) to refresh registration & keep NAT/TCP alive,
+        // and recurring alarms don't wake up from doze: alarm will re-arm itself.
         alarmManager.setAndAllowWhileIdle(
             AlarmManager.ELAPSED_REALTIME_WAKEUP,
-            SystemClock.elapsedRealtime() + 3_000_000,
+            SystemClock.elapsedRealtime() + 1_500_000,
             pendingIntent
         )
         Rlog.d(TAG, "Alarm set")
