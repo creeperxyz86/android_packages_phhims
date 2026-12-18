@@ -24,10 +24,10 @@ class MainActivity : AppCompatActivity() {
     // var na: NetworkAgent? = null
 
     fun connectIke(ctxt: Context) {
-        val ipsecManager = ctxt.getSystemService(IpSecManager::class.java)
-        val nm = ctxt.getSystemService(ConnectivityManager::class.java)
+        val ipsecManager = ctxt.getSystemService(IpSecManager::class.java)!!
+        val nm = ctxt.getSystemService(ConnectivityManager::class.java)!!
 
-        val tm = ctxt.getSystemService(TelephonyManager::class.java)
+        val tm = ctxt.getSystemService(TelephonyManager::class.java)!!
         var network: Network? = null
 
         nm.registerDefaultNetworkCallback(
@@ -315,7 +315,7 @@ class MainActivity : AppCompatActivity() {
     fun updateStatus(str: String) {
         Rlog.d("PHH", str)
         runOnUiThread {
-            val status = findViewById<TextView>(R.id.status)
+            val status = findViewById<TextView>(R.id.status)!!
             status.text = str + "\n" + status.text
         }
     }

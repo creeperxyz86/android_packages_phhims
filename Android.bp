@@ -1,22 +1,67 @@
+cc_library_shared {
+    name: "librnnoise_jni",
+    srcs: [
+        "app/jni/rnnoise_jni.c",
+        "app/jni/rnnoise/src/denoise.c",
+        "app/jni/rnnoise/src/kiss_fft.c",
+        "app/jni/rnnoise/src/rnn.c",
+        "app/jni/rnnoise/src/rnn_data.c",
+        "app/jni/rnnoise/src/pitch.c",
+        "app/jni/rnnoise/src/celt_lpc.c",
+    ],
+    local_include_dirs: [
+        "app/jni/rnnoise/include",
+        "app/jni/rnnoise/src",
+    ],
+    header_libs: ["jni_headers"],
+    shared_libs: ["liblog"],
+    cflags: [
+        "-Wno-unused-parameter",
+        "-Wno-error",
+        "-Wno-implicit-function-declaration",
+    ],
+}
+
 android_app {
     name: "PhhIms",
-    srcs: ["app/src/main/java/**/*.kt", "app/src/main/java/**/*.java"],
+    srcs: [
+        "app/src/main/java/**/*.kt",
+        "app/src/main/java/**/*.java",
+    ],
     resource_dirs: ["app/src/main/res"],
     manifest: "app/src/main/AndroidManifest.xml",
     certificate: "platform",
     privileged: true,
     platform_apis: true,
+    jni_libs: ["librnnoise_jni"],
     static_libs: [
-      "com.google.android.material_material",
-      "kotlinx-coroutines-android",
+        "ImsMediaFramework",
+        "androidx.appcompat_appcompat",
+        "androidx.core_core-ktx",
+        "androidx-constraintlayout_constraintlayout",
+        "com.google.android.material_material",
+        "kotlinx-coroutines-android",
     ],
-    required: ["PhhImsOverlay"],
+    optimize: {
+        enabled: false,
+    },
+    required: [
+        "PhhImsOverlay",
+        "privapp-permissions-me.phh.ims.xml",
+    ],
 }
 
 runtime_resource_overlay {
-  name: "PhhImsOverlay",
-  resource_dirs: ["overlay/res"],
-  manifest: "overlay/AndroidManifest.xml",
-  certificate: "platform",
-  product_specific: true,
+    name: "PhhImsOverlay",
+    resource_dirs: ["overlay/res"],
+    manifest: "overlay/AndroidManifest.xml",
+    certificate: "platform",
+    product_specific: true,
+}
+
+prebuilt_etc {
+    name: "privapp-permissions-me.phh.ims.xml",
+    sub_dir: "permissions",
+    src: "etc/permissions/privapp-permissions-me.phh.ims.xml",
+    filename_from_src: true,
 }

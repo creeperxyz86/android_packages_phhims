@@ -17,6 +17,8 @@ import android.telephony.ims.stub.ImsUtImplBase
 import me.phh.sip.SipHandler
 import me.phh.sip.randomBytes
 import me.phh.sip.toHex
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 // frameworks/base/telephony/java/android/telephony/ims/feature/MmTelFeature.java
 // We extend it through java once because kotlin cannot override
@@ -30,6 +32,115 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
 
     val imsSms = PhhImsSms(slotId)
     lateinit var sipHandler: SipHandler
+    private val callSessions = ConcurrentHashMap<String, ManagedCallSession>()
+
+    private inner class ManagedCallSession(
+        val isIncoming: Boolean,
+        var profile: ImsCallProfile,
+        var sipCallId: String = randomBytes(12).toHex(),
+    ) : ImsCallSessionImplBase() {
+        @Volatile var mState: Int = State.IDLE
+        @Volatile var mListener: ImsCallSessionListener? = null
+        private val terminated = AtomicBoolean(false)
+        @Volatile private var pendingTermination: Pair<ImsReasonInfo, Boolean>? = null
+
+        override fun getCallProfile(): ImsCallProfile = profile
+        override fun getLocalCallProfile(): ImsCallProfile = profile
+        override fun getRemoteCallProfile(): ImsCallProfile = profile
+        override fun getCallId(): String = sipCallId
+        override fun getState(): Int = mState
+        override fun isInCall(): Boolean = mState == State.ESTABLISHED
+
+        override fun getProperty(name: String): String {
+            Rlog.d(TAG, "ImsCallSession.getProperty $name")
+            return ""
+        }
+
+        override fun setListener(listener: ImsCallSessionListener) {
+            Rlog.d(TAG, "Setting CallListener for $sipCallId to $listener")
+            mListener = listener
+            val pending = pendingTermination
+            if (pending != null) {
+                val (reason, startFailed) = pending
+                if (startFailed) {
+                    listener.callSessionInitiatingFailed(reason)
+                } else {
+                    listener.callSessionTerminated(reason)
+                }
+            }
+        }
+
+        override fun close() {
+            Rlog.d(TAG, "Closing call $sipCallId")
+            callSessions.remove(sipCallId, this)
+        }
+
+        override fun start(callee: String, profile: ImsCallProfile) {
+            Rlog.d(TAG, "Starting call with $callee profile $profile")
+            this.profile = profile
+            mState = State.INITIATED
+            sipCallId = sipHandler.call(callee)
+            callSessions[sipCallId] = this
+            mListener?.callSessionInitiating(profile)
+        }
+
+        override fun accept(callType: Int, profile: ImsStreamMediaProfile) {
+            Rlog.d(TAG, "Accepting call $sipCallId with profile $profile")
+            sipHandler.acceptCall(sipCallId)
+            mState = State.ESTABLISHED
+            mListener?.callSessionInitiated(this.profile)
+        }
+
+        override fun deflect(deflectNumber: String?) {
+            Rlog.d(TAG, "Deflecting call $sipCallId to $deflectNumber")
+        }
+
+        override fun reject(reason: Int) {
+            Rlog.d(TAG, "Rejecting call $sipCallId reason=$reason")
+            callSessions.remove(sipCallId, this)
+            sipHandler.rejectCall(sipCallId)
+            notifyTerminated(ImsReasonInfo(ImsReasonInfo.CODE_USER_DECLINE, 0, "Rejected"))
+        }
+
+        override fun terminate(reason: Int) {
+            Rlog.d(TAG, "Terminating call $sipCallId reason=$reason")
+            callSessions.remove(sipCallId, this)
+            sipHandler.terminateCall(sipCallId)
+            notifyTerminated(ImsReasonInfo(ImsReasonInfo.CODE_USER_TERMINATED, 0, "Terminated"))
+        }
+
+        fun notifyProgressing() {
+            if (mState < State.ESTABLISHED) {
+                mState = State.NEGOTIATING
+                mListener?.callSessionProgressing(profile.mediaProfile)
+            }
+        }
+
+        fun notifyConnected() {
+            if (mState != State.TERMINATED) {
+                mState = State.ESTABLISHED
+                mListener?.callSessionInitiated(profile)
+            }
+        }
+
+        fun notifyTerminated(reason: ImsReasonInfo, startFailed: Boolean = false) {
+            if (terminated.compareAndSet(false, true)) {
+                val failInit = startFailed && !isIncoming && mState < State.ESTABLISHED
+                mState = State.TERMINATED
+                callSessions.remove(sipCallId, this)
+                val listener = mListener
+                if (listener != null) {
+                    if (failInit) {
+                        listener.callSessionInitiatingFailed(reason)
+                    } else {
+                        listener.callSessionTerminated(reason)
+                    }
+                } else {
+                    pendingTermination = reason to failInit
+                }
+            }
+        }
+    }
 
     override fun createCallProfile(callSessionType: Int, callType: Int): ImsCallProfile {
         Rlog.d(TAG, "$slotId createCallProfile $callSessionType $callType")
@@ -40,48 +151,7 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
     }
     override fun createCallSession(profile: ImsCallProfile): ImsCallSessionImplBase {
         Rlog.d(TAG, "$slotId createCallSession")
-        return object: ImsCallSessionImplBase() {
-            private val mCallId = randomBytes(12).toHex()
-            lateinit var mListener: ImsCallSessionListener
-            override fun getCallId(): String {
-                return mCallId
-            }
-
-            override fun close() {
-                Rlog.d(TAG, "Closing call")
-            }
-
-            override fun accept(callType: Int, profile: ImsStreamMediaProfile) {
-                Rlog.d(TAG, "Accepting call with callType $callType profile $profile")
-            }
-
-            override fun isInCall(): Boolean {
-                return true
-            }
-
-            override fun start(callee: String, profile: ImsCallProfile) {
-                Rlog.d(TAG, "Starting call with $callee profile $profile")
-                sipHandler.call(callee)
-            }
-
-            override fun getState(): Int {
-                return State.ESTABLISHED
-            }
-
-            override fun setListener(listener: ImsCallSessionListener) {
-                Rlog.d(TAG, "Setting CallListener to $listener")
-                mListener = listener
-            }
-
-            override fun reject(reason: Int) {
-                Rlog.d(TAG, "Rejecting call with reason $reason")
-            }
-
-            override fun terminate(reason: Int) {
-                Rlog.d(TAG, "Terminating call with reason $reason")
-                mListener.callSessionTerminated(ImsReasonInfo(ImsReasonInfo.CODE_USER_TERMINATED, 0, "Kikoo"))
-            }
-        }
+        return ManagedCallSession(isIncoming = false, profile = profile)
     }
 
     fun getInstance(slotId: Int): PhhMmTelFeature {
@@ -126,9 +196,10 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
         sipHandler.onSmsReceived = imsSms::onSmsReceived
         sipHandler.onSmsStatusReportReceived = imsSms::onSmsStatusReportReceived
 
-        var callListener: ImsCallSessionListener? = null
-        sipHandler.onIncomingCall = { handle: Object, from: String, extras: Map<String, String> -> 
-            val callProfile = ImsCallProfile(ImsCallProfile.SERVICE_TYPE_NORMAL, ImsCallProfile.CALL_TYPE_VOICE,
+        sipHandler.onIncomingCall = { _: Object, from: String, extras: Map<String, String> ->
+            val callProfile = ImsCallProfile(
+                ImsCallProfile.SERVICE_TYPE_NORMAL,
+                ImsCallProfile.CALL_TYPE_VOICE,
                 Bundle(),
                 ImsStreamMediaProfile(
                     ImsStreamMediaProfile.AUDIO_QUALITY_EVS_FB,
@@ -136,80 +207,45 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
                     ImsStreamMediaProfile.VIDEO_QUALITY_NONE,
                     ImsStreamMediaProfile.DIRECTION_INACTIVE,
                     ImsStreamMediaProfile.RTT_MODE_DISABLED,
-                ))
+                )
+            )
 
             callProfile.setCallExtra(ImsCallProfile.EXTRA_OI, from)
             callProfile.setCallExtra(ImsCallProfile.EXTRA_DISPLAY_TEXT, from)
-            notifyIncomingCall(object: ImsCallSessionImplBase() {
-                var mState = State.IDLE
-                override fun getCallProfile(): ImsCallProfile {
-                    return callProfile
-                }
-                override fun setListener(listener: ImsCallSessionListener) {
-                    Rlog.d(TAG, "Setting CallListener to $listener")
-                    callListener = listener
-                }
-
-                override fun getCallId(): String {
-                    return extras["call-id"]!!
-                }
-
-                override fun getLocalCallProfile(): ImsCallProfile {
-                    return callProfile
-                }
-                override fun getRemoteCallProfile(): ImsCallProfile {
-                    return callProfile
-                }
-                override fun getProperty(name: String): String {
-                    Rlog.d(TAG, "ImsCallSession.getProperty " + name)
-                    return ""
-                }
-
-                override fun getState(): Int {
-                    return mState
-                }
-
-                override fun start(callee: String, profile: ImsCallProfile) {
-                    Rlog.d(TAG, "Starting call with $callee")
-                }
-
-                override fun accept(callType: Int, profile: ImsStreamMediaProfile) {
-                    Rlog.d(TAG, "Accepting call with profile $profile")
-                    sipHandler.acceptCall()
-                    mState = State.ESTABLISHED
-                    callListener?.callSessionInitiated(callProfile)
-                }
-
-                override fun deflect(deflectNumber: String?) {
-                    Rlog.d(TAG, "Deflecting call to $deflectNumber")
-                }
-
-                override fun reject(reason: Int) {
-                    sipHandler.rejectCall()
-                    Rlog.d(TAG, "Rejecting call $reason")
-                }
-
-                override fun terminate(reason: Int) {
-                    sipHandler.terminateCall()
-                    Rlog.d(TAG, "Terminating call")
-                }
-
-            }, Bundle())
+            val sipCallId = extras["call-id"]!!
+            val session = ManagedCallSession(
+                isIncoming = true,
+                profile = callProfile,
+                sipCallId = sipCallId,
+            )
+            callSessions[sipCallId] = session
+            notifyIncomingCall(session, Bundle())
         }
-        sipHandler.onCancelledCall = { param: Object, s: String, map: Map<String, String> ->
-            Rlog.d(TAG, "Cancelling call")
-            val statusCode = map["statusCode"]?.toInt() ?: -1
-            if (statusCode >= 400) {
-                val statusMessage = map["statusString"] ?: "Kikoo"
-                callListener?.callSessionTerminated(ImsReasonInfo(ImsReasonInfo.CODE_NETWORK_REJECT, 0, statusMessage))
+        sipHandler.onCallProgressing = { callId: String ->
+            callSessions[callId]?.notifyProgressing()
+        }
+        sipHandler.onCallConnected = { callId: String ->
+            callSessions[callId]?.notifyConnected()
+        }
+        sipHandler.onCancelledCall = { _: Object, _: String, map: Map<String, String> ->
+            val callId = map["call-id"]
+            val statusCode = map["statusCode"]?.toIntOrNull() ?: -1
+            Rlog.d(TAG, "Cancelling call callId=$callId statusCode=$statusCode")
+            val session = if (callId != null) callSessions.remove(callId) else null
+            val reason = if (statusCode >= 400) {
+                val statusMessage = map["statusString"] ?: "Rejected"
+                ImsReasonInfo(ImsReasonInfo.CODE_NETWORK_REJECT, statusCode, statusMessage)
             } else {
-                callListener?.callSessionTerminated(
-                    ImsReasonInfo(
-                        ImsReasonInfo.CODE_USER_TERMINATED_BY_REMOTE,
-                        0,
-                        "Kikoo"
-                    )
-                )
+                ImsReasonInfo(ImsReasonInfo.CODE_USER_TERMINATED_BY_REMOTE, 0, "Remote terminated")
+            }
+            if (session != null) {
+                session.notifyTerminated(reason, startFailed = statusCode >= 400)
+            } else {
+                // Fallback if no call-id matched
+                for ((id, s) in callSessions.entries.toList()) {
+                    callSessions.remove(id, s)
+                    s.notifyTerminated(reason, startFailed = statusCode >= 400)
+                }
             }
         }
 
